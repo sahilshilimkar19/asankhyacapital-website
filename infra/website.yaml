@@ -1,0 +1,452 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  asankhyacapital.com static website: private S3 bucket + CloudFront (OAC, clean-URL function, security
+  headers, branded 404), the Route 53 zone with the domain's DNS records (incl. Zoho Mail), and the
+  GitHub Actions OIDC deploy role. Deploy in ap-south-1; see infra/README.md.
+
+Parameters:
+  DomainName:
+    Type: String
+    Default: asankhyacapital.com
+  WebsiteTarget:
+    Type: String
+    Default: vercel
+    AllowedValues: [vercel, cloudfront]
+    Description: >-
+      Where the apex and www point. "vercel" = today's A record (no visible change).
+      "cloudfront" = cutover to this distribution (needs CertificateArn).
+  VercelIp:
+    Type: String
+    Default: 216.198.79.1
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM certificate in us-east-1 for the apex + www. Empty = no custom domain on CloudFront yet.
+  KeepLegacyGoDaddyRecords:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: The old GoDaddy-email leftovers (email CNAME, autodiscover SRV). Owner approved removing them after the migration.
+  GitHubRepo:
+    Type: String
+    Default: sahilshilimkar19/asankhyacapital-website
+  GitHubBranch:
+    Type: String
+    Default: main
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
+  OnCloudFront: !Equals [!Ref WebsiteTarget, cloudfront]
+  KeepLegacy: !Equals [!Ref KeepLegacyGoDaddyRecords, 'true']
+
+Rules:
+  CutoverNeedsCertificate:
+    RuleCondition: !Equals [!Ref WebsiteTarget, cloudfront]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CertificateArn, '']]
+        AssertDescription: WebsiteTarget=cloudfront requires CertificateArn.
+
+Resources:
+  # ---------------------------------------------------------------- storage
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'asankhyacapital-website-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt SiteBucket.Arn
+              - !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # ---------------------------------------------------------------- CDN
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: asankhyacapital-website-oac
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Keep in sync with infra/clean-urls-function.js (node infra/clean-urls-function.test.mjs checks this).
+  CleanUrlsFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: asankhyacapital-clean-urls
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Canonical host, redirects and clean URLs for asankhyacapital.com
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        // CloudFront Function (viewer-request, runtime cloudfront-js-2.0): canonical host, redirects, clean URLs.
+        // Mirrors what Vercel does today (vercel.json: cleanUrls, trailingSlash: false, /bharat-fund redirects).
+        //
+        //   www.asankhyacapital.com/<path>   -> 308 https://asankhyacapital.com/<path>
+        //   /index.html, /index              -> 308 /
+        //   /bharat-fund(.html)(/)           -> 308 /bharat-growth-fund
+        //   /about.html                      -> 308 /about
+        //   /about/                          -> 308 /about
+        //   /                                -> untouched (default root object serves index.html)
+        //   /about                           -> rewritten to /about.html (address bar unchanged)
+        //   /assets/x.js, /sitemap.xml, ...  -> untouched
+        //
+        // Every redirect is a single hop to an absolute https://asankhyacapital.com URL and keeps the query
+        // string (UTM tags). Unknown pages become /<name>.html, which S3 answers with 403; the distribution's
+        // custom error responses turn that into HTTP 404 with /404.html.
+
+        var CANONICAL_HOST = 'asankhyacapital.com';
+
+        var REDIRECTS = {
+          '/index': '/',
+          '/bharat-fund': '/bharat-growth-fund',
+        };
+
+        function queryString(qs) {
+          var parts = [];
+          for (var key in qs) {
+            var entry = qs[key];
+            if (entry.multiValue) {
+              for (var i = 0; i < entry.multiValue.length; i++) {
+                var v = entry.multiValue[i].value;
+                parts.push(v === '' ? key : key + '=' + v);
+              }
+            } else {
+              parts.push(entry.value === '' ? key : key + '=' + entry.value);
+            }
+          }
+          return parts.length ? '?' + parts.join('&') : '';
+        }
+
+        function redirect(path, request) {
+          return {
+            statusCode: 308,
+            statusDescription: 'Permanent Redirect',
+            headers: {
+              location: { value: 'https://' + CANONICAL_HOST + path + queryString(request.querystring) },
+            },
+          };
+        }
+
+        function handler(event) {
+          var request = event.request;
+          var uri = request.uri;
+          var host = request.headers.host ? request.headers.host.value.toLowerCase() : '';
+
+          // Work out the canonical path for this request.
+          var path = uri;
+          while (path.length > 1 && path.endsWith('/')) {
+            path = path.slice(0, -1);
+          }
+          if (path.endsWith('.html')) {
+            path = path.slice(0, -5);
+            if (path === '') {
+              path = '/';
+            }
+          }
+          if (REDIRECTS[path]) {
+            path = REDIRECTS[path];
+          }
+
+          // Wrong host (www) or non-canonical path: one redirect straight to the final URL.
+          if (host === 'www.' + CANONICAL_HOST || path !== uri) {
+            return redirect(path, request);
+          }
+
+          if (uri === '/') {
+            return request;
+          }
+
+          // Extensionless last segment: serve the matching .html page.
+          var lastSegment = uri.slice(uri.lastIndexOf('/') + 1);
+          if (lastSegment.indexOf('.') === -1) {
+            request.uri = uri + '.html';
+          }
+          return request;
+        }
+
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: asankhyacapital-security-headers
+        Comment: HSTS 2y (same as Vercel), nosniff, referrer policy, no framing
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 63072000
+            IncludeSubdomains: false
+            Preload: false
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: asankhyacapital.com website
+        Enabled: true
+        Aliases: !If
+          - HasCertificate
+          - [!Ref DomainName, !Sub 'www.${DomainName}']
+          - !Ref AWS::NoValue
+        ViewerCertificate: !If
+          - HasCertificate
+          - AcmCertificateArn: !Ref CertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_All
+        DefaultRootObject: index.html
+        Origins:
+          - Id: site-bucket
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: site-bucket
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt CleanUrlsFunction.FunctionMetadata.FunctionARN
+        CustomErrorResponses:
+          # S3 answers 403 for missing keys (CloudFront has no ListBucket), so map both to a real 404.
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: /404.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: /404.html
+            ErrorCachingMinTTL: 10
+
+  # ---------------------------------------------------------------- DNS
+  HostedZone:
+    Type: AWS::Route53::HostedZone
+    DeletionPolicy: Retain          # recreating the zone would change its nameservers
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Ref DomainName
+      HostedZoneConfig:
+        Comment: Public DNS for asankhyacapital.com (registrar stays at GoDaddy)
+
+  # Website. One resource per name/type, updated in place at cutover (an UPSERT, no gap).
+  # Before cutover www is an A record to the Vercel IP; today it's a CNAME to the apex, which resolves the same.
+  ApexA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Ref DomainName
+      Type: A
+      TTL: !If [OnCloudFront, !Ref AWS::NoValue, '600']
+      ResourceRecords: !If [OnCloudFront, !Ref AWS::NoValue, [!Ref VercelIp]]
+      AliasTarget: !If
+        - OnCloudFront
+        - DNSName: !GetAtt Distribution.DomainName
+          HostedZoneId: Z2FDTNDATAQYW2 # CloudFront
+          EvaluateTargetHealth: false
+        - !Ref AWS::NoValue
+
+  WwwA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Sub 'www.${DomainName}'
+      Type: A
+      TTL: !If [OnCloudFront, !Ref AWS::NoValue, '600']
+      ResourceRecords: !If [OnCloudFront, !Ref AWS::NoValue, [!Ref VercelIp]]
+      AliasTarget: !If
+        - OnCloudFront
+        - DNSName: !GetAtt Distribution.DomainName
+          HostedZoneId: Z2FDTNDATAQYW2
+          EvaluateTargetHealth: false
+        - !Ref AWS::NoValue
+
+  ApexAAAA:
+    Type: AWS::Route53::RecordSet
+    Condition: OnCloudFront
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Ref DomainName
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+
+  WwwAAAA:
+    Type: AWS::Route53::RecordSet
+    Condition: OnCloudFront
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Sub 'www.${DomainName}'
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+
+  # Email (Zoho Mail) and verification records: copied exactly from the GoDaddy zone export of 2026-11-30.
+  # Change these only with the site owner's approval.
+  ApexMX:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Ref DomainName
+      Type: MX
+      TTL: '3600'
+      ResourceRecords:
+        - 10 mx.zoho.in.
+        - 20 mx2.zoho.in.
+        - 50 mx3.zoho.in.
+
+  ApexTXT:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Ref DomainName
+      Type: TXT
+      TTL: '3600'
+      ResourceRecords:
+        - '"google-site-verification=GHIhY93jr4iWzd47kPw4iTZaP4E9bPqyCg-sUJN0DKc"'
+        - '"v=spf1 include:zoho.in ~all"'
+        - '"zoho-verification=zb58072205.zmverify.zoho.in"'
+
+  # Leftovers from GoDaddy email; kept for exact parity until after the migration.
+  LegacyEmailCNAME:
+    Type: AWS::Route53::RecordSet
+    Condition: KeepLegacy
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Sub 'email.${DomainName}'
+      Type: CNAME
+      TTL: '3600'
+      ResourceRecords: [email.secureserver.net.]
+
+  LegacyAutodiscoverSRV:
+    Type: AWS::Route53::RecordSet
+    Condition: KeepLegacy
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Sub '_autodiscover._tcp.${DomainName}'
+      Type: SRV
+      TTL: '3600'
+      ResourceRecords: ['0 0 443 autodiscover.secureserver.net.']
+
+  # ---------------------------------------------------------------- CI/CD (GitHub Actions, no stored keys)
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: asankhyacapital-website-deploy
+      Description: Assumed by GitHub Actions on the website repo's main branch to deploy the site
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepo}:ref:refs/heads/${GitHubBranch}'
+      Policies:
+        - PolicyName: deploy-website
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListSiteBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt SiteBucket.Arn
+              - Sid: WriteSiteObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub '${SiteBucket.Arn}/*'
+              - Sid: InvalidateCdn
+                Effect: Allow
+                Action: [cloudfront:CreateInvalidation, cloudfront:GetInvalidation]
+                Resource: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+
+Outputs:
+  BucketName:
+    Value: !Ref SiteBucket
+  DistributionId:
+    Value: !Ref Distribution
+  DistributionDomainName:
+    Value: !GetAtt Distribution.DomainName
+  HostedZoneId:
+    Value: !Ref HostedZone
+  NameServers:
+    Value: !Join [', ', !GetAtt HostedZone.NameServers]
+  DeployRoleArn:
+    Value: !GetAtt DeployRole.Arn
