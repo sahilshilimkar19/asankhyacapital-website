@@ -40,9 +40,16 @@ Parameters you don't pass keep their current values. The hosted zone and bucket 
    exactly like GoDaddy (A, www, MX, TXT, email CNAME, autodiscover SRV were compared on 2026-12-04).
    Before cutover, `www` is an A record to the Vercel IP rather than a CNAME to the apex; it resolves the same.
    Check propagation: `nslookup -type=NS asankhyacapital.com 8.8.8.8` should list the `awsdns` servers.
-2. **Certificate.** In ACM **us-east-1**, request a public certificate for `asankhyacapital.com` and
-   `www.asankhyacapital.com`, with DNS validation, then *Create records in Route 53*. Keep those CNAMEs forever.
-   Then redeploy with `CertificateArn=<arn>`. This adds the custom domains to CloudFront but doesn't move traffic yet.
+2. **Certificate.** [`certificate.yaml`](certificate.yaml) is its own stack, `asankhyacapital-certificate`,
+   in **us-east-1**, because CloudFront only accepts certificates from there. It requests the ACM certificate
+   for `asankhyacapital.com` and `www`, and creates the DNS-validation CNAMEs in Route 53 itself. Keep those
+   CNAMEs forever: ACM needs them to auto-renew.
+   ```bash
+   aws cloudformation deploy --stack-name asankhyacapital-certificate --template-file certificate.yaml \
+     --region us-east-1 --tags Project=asankhyacapital-website Environment=production
+   ```
+   Then redeploy `website.yaml` with `CertificateArn=<arn>`. This adds the custom domains to CloudFront but
+   doesn't move traffic yet.
    Test with `infra/smoke-test.sh https://asankhyacapital.com --resolve asankhyacapital.com:443:<edge-ip> --resolve www.asankhyacapital.com:443:<edge-ip>`.
 3. **Cutover.** Redeploy with `WebsiteTarget=cloudfront`. The apex and www records switch in place to alias
    A/AAAA records pointing at CloudFront. Run `infra/smoke-test.sh`. Add `push: branches: [main]` to

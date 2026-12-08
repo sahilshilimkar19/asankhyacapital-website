@@ -1,0 +1,35 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  ACM certificate for asankhyacapital.com + www, used by the CloudFront distribution in website.yaml.
+  Must be deployed in us-east-1 (CloudFront only accepts certificates from there). DNS-validated: the
+  validation CNAMEs are created in the Route 53 zone automatically and must stay there so ACM can
+  auto-renew the certificate.
+
+Parameters:
+  DomainName:
+    Type: String
+    Default: asankhyacapital.com
+  HostedZoneId:
+    Type: String
+    Default: Z02567333LRUKTLD6VSAC
+
+Resources:
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      DomainName: !Ref DomainName
+      SubjectAlternativeNames:
+        - !Sub 'www.${DomainName}'
+      ValidationMethod: DNS
+      KeyAlgorithm: RSA_2048
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+        - DomainName: !Sub 'www.${DomainName}'
+          HostedZoneId: !Ref HostedZoneId
+
+Outputs:
+  CertificateArn:
+    Value: !Ref Certificate
