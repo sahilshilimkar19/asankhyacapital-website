@@ -22,15 +22,18 @@ export function FundStructure() {
         <div className={s.card} {...srItem(1)}>
           <h3>Who this is for</h3>
           <p className={s.spaced}>
-            Investors who can hold a multi-year horizon and want direct access to the same
-            disciplined, 6 Pillars-tested research process described throughout this site.
+            Investors with a long-term investment horizon, a tolerance for market volatility
+            and an understanding of the risks associated with alternative investments. Bharat
+            Growth Fund is designed for investors who value disciplined, research-driven
+            capital allocation and seek exposure to opportunities across listed equities,
+            pre-IPO investments, and other permitted investment avenues.
           </p>
           <h3>What this is not</h3>
           <p>
-            A publicly solicited product. Fund-specific terms, NAVs and performance are
-            shared only with qualified investors after a suitability check — the
-            qualification form on our Contact page is the first step in that process, not a
-            subscription form.
+            Bharat Growth Fund is not a guaranteed-return investment or a conventional mutual
+            fund. It is a privately placed Category III AIF involving market, liquidity and
+            investment risks, with its investment strategy, terms, expenses and redemption
+            provisions governed by the Placement Memorandum and applicable regulations.
           </p>
         </div>
       </ScrollReveal>

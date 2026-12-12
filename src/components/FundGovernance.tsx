@@ -5,8 +5,8 @@ import s from './FundGovernance.module.css'
 const PARTIES = [
   { label: 'Sponsor', value: 'Asankhya Capital Management Private Limited' },
   { label: 'Trustee', value: 'Axis Trustee Services Limited' },
-  { label: 'Custodian', value: '[To be appointed]' },
-  { label: 'RTA', value: '[To be appointed]' },
+  { label: 'Custodian', value: 'ICICI Bank Limited' },
+  { label: 'RTA', value: 'Purva Sharegistry India Pvt Ltd.' },
 ] as const
 
 export function FundGovernance() {
