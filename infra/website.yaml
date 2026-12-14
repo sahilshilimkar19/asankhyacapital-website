@@ -392,6 +392,29 @@ Resources:
       TTL: '3600'
       ResourceRecords: ['0 0 443 autodiscover.secureserver.net.']
 
+  # Zoho Mail DKIM (selector "zmail", 2048-bit, generated in Zoho Admin on 2026-12-14).
+  # Over 255 characters, so it is split into two strings inside one TXT record.
+  ZohoDkimTXT:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Sub 'zmail._domainkey.${DomainName}'
+      Type: TXT
+      TTL: '3600'
+      ResourceRecords:
+        - '"v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA28tlVucX7TTcyzK7K4YYEjF2aADyjZyflIigiE6WfzncTLq+d4zCd0B673Z/MLMk9fHDC31XrgWvLEvCDim+VN42Su/pNlLB/+oWq1dBC2iizKOGw2HFV0wI6wx+hguKQ2tR5SUXZtlkRaUdngyObLRyvAXLHj/E0Z4s+F6U9lWjqpqRv4Hz3A/00bzCWMMNE" "9Jh9/hWOJ4ShhlSr1BwP6m6l/OtUV8injQR5K7rswEI2ghG7tm/Os2p7IndobMQAmh/3u4bdWR+bbpl9zjc+pRCy5zDV7VwgQLwsL9yEg6OSejeH6+dglObCt/w23w0RV4+DXOIpEHoc1U1bH6jrwIDAQAB"'
+
+  # DMARC in monitoring mode only (p=none): receivers check SPF/DKIM alignment but nothing is rejected or quarantined.
+  DmarcTXT:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Sub '_dmarc.${DomainName}'
+      Type: TXT
+      TTL: '3600'
+      ResourceRecords:
+        - '"v=DMARC1; p=none"'
+
   # ---------------------------------------------------------------- CI/CD (GitHub Actions, no stored keys)
   GitHubOidcProvider:
     Type: AWS::IAM::OIDCProvider
