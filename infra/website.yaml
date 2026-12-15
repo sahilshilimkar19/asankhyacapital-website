@@ -30,6 +30,13 @@ Parameters:
   GitHubRepo:
     Type: String
     Default: sahilshilimkar19/asankhyacapital-website
+  GitHubImmutableRepo:
+    Type: String
+    Default: sahilshilimkar19@152052215/asankhyacapital-website@1306512678
+    Description: >-
+      The repo as GitHub's immutable OIDC subject names it (owner@owner-id/repo@repo-id). This repo has
+      use_immutable_subject on, so tokens carry this form. Check with
+      gh api repos/<owner>/<repo>/actions/oidc/customization/sub
   GitHubBranch:
     Type: String
     Default: main
@@ -441,7 +448,9 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepo}:ref:refs/heads/${GitHubBranch}'
+                token.actions.githubusercontent.com:sub:
+                  - !Sub 'repo:${GitHubImmutableRepo}:ref:refs/heads/${GitHubBranch}'
+                  - !Sub 'repo:${GitHubRepo}:ref:refs/heads/${GitHubBranch}'
       Policies:
         - PolicyName: deploy-website
           PolicyDocument:
