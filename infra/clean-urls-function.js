@@ -1,51 +1,85 @@
-// CloudFront Function (viewer-request, cloudfront-js-2.0) — clean URLs.
+// CloudFront Function (viewer-request, runtime cloudfront-js-2.0): canonical host, redirects, clean URLs.
+// Mirrors what Vercel does today (vercel.json: cleanUrls, trailingSlash: false, /bharat-fund redirects).
 //
-//   /about        -> serves /about.html (URI rewrite; address bar unchanged)
-//   /about/       -> same as /about
-//   /about.html   -> 301 /about   (one canonical URL per page)
-//   /index.html   -> 301 /
-//   /             -> untouched (Default Root Object)
-//   /assets/x.js, /favicon.svg, /sitemap.xml, ... -> untouched
+//   www.asankhyacapital.com/<path>   -> 308 https://asankhyacapital.com/<path>
+//   /index.html, /index              -> 308 /
+//   /bharat-fund(.html)(/)           -> 308 /bharat-growth-fund
+//   /about.html                      -> 308 /about
+//   /about/                          -> 308 /about
+//   /                                -> untouched (default root object serves index.html)
+//   /about                           -> rewritten to /about.html (address bar unchanged)
+//   /assets/x.js, /sitemap.xml, ...  -> untouched
 //
-// The 403/404 -> /404.html custom error mapping is origin-side and does
-// not pass through this function, so error behavior is unchanged.
+// Every redirect is a single hop to an absolute https://asankhyacapital.com URL and keeps the query
+// string (UTM tags). Unknown pages become /<name>.html, which S3 answers with 403; the distribution's
+// custom error responses turn that into HTTP 404 with /404.html.
 
-function redirect(location) {
+var CANONICAL_HOST = 'asankhyacapital.com';
+
+var REDIRECTS = {
+  '/index': '/',
+  '/bharat-fund': '/bharat-growth-fund',
+};
+
+function queryString(qs) {
+  var parts = [];
+  for (var key in qs) {
+    var entry = qs[key];
+    if (entry.multiValue) {
+      for (var i = 0; i < entry.multiValue.length; i++) {
+        var v = entry.multiValue[i].value;
+        parts.push(v === '' ? key : key + '=' + v);
+      }
+    } else {
+      parts.push(entry.value === '' ? key : key + '=' + entry.value);
+    }
+  }
+  return parts.length ? '?' + parts.join('&') : '';
+}
+
+function redirect(path, request) {
   return {
-    statusCode: 301,
-    statusMessage: 'Moved Permanently',
-    headers: { location: { value: location } },
+    statusCode: 308,
+    statusDescription: 'Permanent Redirect',
+    headers: {
+      location: { value: 'https://' + CANONICAL_HOST + path + queryString(request.querystring) },
+    },
   };
 }
 
 function handler(event) {
   var request = event.request;
   var uri = request.uri;
+  var host = request.headers.host ? request.headers.host.value.toLowerCase() : '';
 
-  if (uri === '/' || uri === '') {
+  // Work out the canonical path for this request.
+  var path = uri;
+  while (path.length > 1 && path.endsWith('/')) {
+    path = path.slice(0, -1);
+  }
+  if (path.endsWith('.html')) {
+    path = path.slice(0, -5);
+    if (path === '') {
+      path = '/';
+    }
+  }
+  if (REDIRECTS[path]) {
+    path = REDIRECTS[path];
+  }
+
+  // Wrong host (www) or non-canonical path: one redirect straight to the final URL.
+  if (host === 'www.' + CANONICAL_HOST || path !== uri) {
+    return redirect(path, request);
+  }
+
+  if (uri === '/') {
     return request;
   }
-  if (uri === '/index.html') {
-    return redirect('/');
-  }
-  if (uri.endsWith('.html')) {
-    return redirect(uri.slice(0, -5));
-  }
 
-  // Normalize trailing slashes: /about/ -> /about
-  var clean = uri;
-  while (clean.length > 1 && clean.endsWith('/')) {
-    clean = clean.slice(0, -1);
-  }
-  if (clean === '/' || clean === '') {
-    return request;
-  }
-
-  var lastSegment = clean.split('/').pop();
+  // Extensionless last segment: serve the matching .html page.
+  var lastSegment = uri.slice(uri.lastIndexOf('/') + 1);
   if (lastSegment.indexOf('.') === -1) {
-    request.uri = clean + '.html';
-  } else if (clean !== uri) {
-    request.uri = clean;
+    request.uri = uri + '.html';
   }
   return request;
 }
